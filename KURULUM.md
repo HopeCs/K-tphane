@@ -1,5 +1,17 @@
 # Windows Kurulumu
 
+## Kolay yol (hiçbir şey derlemeden)
+
+Windows 10/11, 64-bit gerekir.
+
+1. İndir: https://github.com/HopeCs/K-tphane/releases/download/windows/kutuphane-windows.zip
+2. Zip'e sağ tıkla → **Tümünü ayıkla** → örneğin `C:\kutuphane`.
+3. `kutuphane.exe` çalıştır; masaüstüne kısayol oluştur. "Windows kişisel bilgisayarınızı korudu" çıkarsa **Ek bilgi → Yine de çalıştır**.
+
+Güncelleme: yeni zip'i indirip aynı klasörün üzerine ayıkla. Veriler silinmez.
+
+İlk giriş ve veri taşıma için aşağıdaki 3. ve 4. bölümlere bak. 1, 2 ve 5. bölümler yalnız kendin derlemek istersen gerekir.
+
 ## 1. Gerekli programlar (bir kez)
 
 1. [Git](https://git-scm.com/download/win)
