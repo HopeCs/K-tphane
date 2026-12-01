@@ -1,3 +1,5 @@
-# kutuphane
+# Kütüphane
 
-A new Flutter project.
+Okul kütüphanesi programı (Flutter, Windows ve macOS).
+
+Windows kurulumu: [KURULUM.md](KURULUM.md)
