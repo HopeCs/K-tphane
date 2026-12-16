@@ -33,7 +33,13 @@ jobs:
           }
           Compress-Archive -Path "$out\*" -DestinationPath kutuphane-windows.zip
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kutuphane-windows
+          path: build/windows/x64/runner/Release
+
       - name: Yayinla
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
