@@ -1,8 +1,11 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import '../../data/models.dart';
 import '../../data/repo.dart';
 import '../../services/barcode_repair.dart';
 import '../../services/excel_service.dart';
+import '../../services/isbn_lookup.dart';
 import '../../services/pdf_service.dart';
 import '../common.dart';
 import '../theme.dart';
@@ -21,18 +24,27 @@ class _BooksPageState extends State<BooksPage> {
   final repo = Repo.i;
   final q = TextEditingController();
   final bc = TextEditingController(), title = TextEditingController(), author = TextEditingController(),
-      pub = TextEditingController(), year = TextEditingController(), pages = TextEditingController(),
+      pub = TextEditingController(), pages = TextEditingController(),
       cat = TextEditingController(), inv = TextEditingController(), shelf = TextEditingController(),
       cab = TextEditingController(), qty = TextEditingController(text: '1'), desc = TextEditingController();
   final scanCtl = TextEditingController();
   final scanFocus = FocusNode(), titleFocus = FocusNode();
+  final wandFocus = FocusNode(skipTraversal: true); // Tab: barkod -> kitap adı
+  bool onlyOurs = false; // yalnız barkodunu bizim verdiklerimiz
+  Set<int> ours = {}; // etiketi basılacaklar: listede boyanır
+  Map<int, String> places = {}; // kitap id -> rafta kaçıncı ("7", adet fazlaysa "7-9")
   bool scanned = false; // formdaki kitap barkod okutularak mı geldi
   int sameCode = 0; // okutulan barkodu taşıyan kitap sayısı
+  bool rebind = false; // sıradaki okutma seçili kitabın barkodunu değiştirir
   List<Book> items = [];
-  List<String> cats = [];
+  List<String> cats = [], authors = [], publishers = [];
   Book? sel;
   String by = 'hepsi';
+  String? cabFilter, shelfFilter; // null = hepsi
+  List<String> cabs = [], shelves = [];
   double? progress;
+  bool camera = false;
+  String? camSeen; // kamera aynı kitabı saniyede defalarca okur
 
   @override
   void initState() {
@@ -40,12 +52,62 @@ class _BooksPageState extends State<BooksPage> {
     bc.text = widget.newBarcode ?? '';
     title.text = widget.newTitle ?? '';
     _load();
+    _suggestInv();
   }
 
   Future<void> _load() async {
-    final r = await repo.books(q: q.text, by: by);
+    var r = onlyOurs ? await repo.ownBarcodeBooks(q: q.text, by: by) : await repo.books(q: q.text, by: by);
+    final all = await repo.books();
+    List<String> distinct(Iterable<String> v) => v.where((x) => x.isNotEmpty).toSet().toList()
+      ..sort((a, b) => (int.tryParse(a) ?? 0) != (int.tryParse(b) ?? 0) ? (int.tryParse(a) ?? 0).compareTo(int.tryParse(b) ?? 0) : a.compareTo(b));
+    cabs = distinct(all.map((b) => b.cabinetNo));
+    if (!cabs.contains(cabFilter)) cabFilter = null;
+    // Dolap seçiliyse raf listesi yalnız o dolabın rafları.
+    shelves = distinct(all.where((b) => cabFilter == null || b.cabinetNo == cabFilter).map((b) => b.shelfNo));
+    if (!shelves.contains(shelfFilter)) shelfFilter = null;
+    r = r.where((b) => (cabFilter == null || b.cabinetNo == cabFilter) && (shelfFilter == null || b.shelfNo == shelfFilter)).toList();
     final c = await repo.categories();
-    if (mounted) setState(() { items = r; cats = c; });
+    // Demirbaş sırası alttan yukarı: 1 en altta, son kayıt en üstte.
+    int no(Book b) => Repo.inventoryNumbers(b.inventoryNo)?.first ?? 0;
+    r.sort((a, b) => no(b).compareTo(no(a)));
+    // shortcut: sıra demirbaş no'ya (kayıt sırasına) göre; raftaki yer değişirse tutmaz, o zaman elle "sıra" alanı gerekir.
+    final byShelf = [for (final b in all) if (b.cabinetNo.isNotEmpty && b.shelfNo.isNotEmpty) b]
+      ..sort((a, b) => no(a) != no(b) ? no(a).compareTo(no(b)) : a.id!.compareTo(b.id!));
+    final last = <(String, String), int>{}, order = <int, String>{};
+    for (final b in byShelf) {
+      final key = (b.cabinetNo, b.shelfNo), from = (last[key] ?? 0) + 1, to = from + b.quantity - 1;
+      last[key] = to;
+      order[b.id!] = from == to ? '$from' : '$from-$to';
+    }
+    final o = (await repo.unprintedLabels()).map((b) => b.id!).toSet();
+    final a = await repo.suggestions('author'), p = await repo.suggestions('publisher');
+    if (mounted) setState(() { items = r; places = order; cats = c; ours = o; authors = a; publishers = p; });
+  }
+
+  /// Yazdıkça öneren kutu. Ok tuşu + Enter ya da tıklama seçer; yeni ad aynen kalır.
+  Widget _suggest(String label, TextEditingController target, List<String> options, {double width = 368, int minChars = 2}) => SizedBox(
+        width: width,
+        child: Autocomplete<String>(
+          optionsBuilder: (v) => v.text.length < minChars ? const <String>[] : options.where((o) => Repo.fold(o).contains(Repo.fold(v.text))).take(20),
+          onSelected: (v) => target.text = v,
+          fieldViewBuilder: (c, ctl, fn, submit) {
+            if (ctl.text != target.text) ctl.text = target.text;
+            ctl.addListener(() => target.text = ctl.text);
+            return TextField(controller: ctl, focusNode: fn, onSubmitted: (_) => submit(), decoration: InputDecoration(labelText: label, isDense: true, border: const OutlineInputBorder()));
+          },
+        ),
+      );
+
+  /// Yeni kayıt formunda sıradaki demirbaş no ile son tür/raf/dolap hazır gelir; elle değiştirilebilir.
+  Future<void> _suggestInv() async {
+    final no = await repo.nextInventoryNo();
+    final lastShelf = await repo.setting('last_shelf'), lastCab = await repo.setting('last_cabinet');
+    final lastCat = await repo.setting('last_category');
+    if (!mounted || sel != null) return;
+    for (final (box, value) in [(inv, no), (shelf, lastShelf), (cab, lastCab), (cat, lastCat)]) {
+      if (box.text.isEmpty) box.text = value;
+    }
+    setState(() {}); // tür kutusu yeniden çizilince değeri alır
   }
 
   Future<void> _scan(String raw) async {
@@ -58,6 +120,11 @@ class _BooksPageState extends State<BooksPage> {
       bigToast(context, 'BARKOD OKUNAMADI', '"$text" barkod değil. Tekrar okutun.', error: true);
       return scanFocus.requestFocus();
     }
+    if (rebind && sel != null && !Barcodes.isPlaceholder(code)) {
+      ScanFeedback.ok();
+      bc.text = code;
+      return _save();
+    }
     // "0", "1" gibi yer tutucular kitap tanımlamaz.
     final found = Barcodes.isPlaceholder(code) ? <Book>[] : (await repo.books(q: code, by: 'barkod')).where((b) => b.barcode == code).toList();
     if (!mounted) return;
@@ -66,11 +133,30 @@ class _BooksPageState extends State<BooksPage> {
     if (found.isEmpty) {
       _fill(null);
       bc.text = code;
-      return titleFocus.requestFocus();
+      titleFocus.requestFocus();
+      return _autofill(code);
     }
     _fill(items.where((b) => b.id == found.first.id).firstOrNull ?? found.first);
     setState(() { scanned = true; sameCode = found.length; });
     scanFocus.requestFocus();
+  }
+
+  /// İnternetten gelen bilgi yalnız boş kutulara yazılır; kaydetmek kullanıcıda.
+  Future<void> _autofill(String code) async {
+    final info = await IsbnLookup.find(code);
+    if (info == null || !mounted || sel != null || bc.text != code) return;
+    for (final (box, value) in [(title, info.title), (author, info.author), (pub, info.publisher), (pages, info.pages)]) {
+      if (box.text.isEmpty) box.text = value;
+    }
+    setState(() {});
+  }
+
+  void _onCamera(BarcodeCapture capture) {
+    final code = capture.barcodes.firstOrNull?.rawValue;
+    // Kaydedilmemiş yeni kitap formda dururken başka okuma onu silmesin.
+    if (code == null || code == camSeen || (sel == null && title.text.isNotEmpty)) return;
+    camSeen = code;
+    _scan(code);
   }
 
   /// Sıradaki kitap için boş form, imleç barkod kutusunda.
@@ -98,11 +184,11 @@ class _BooksPageState extends State<BooksPage> {
   void _fill(Book? b) {
     sel = b;
     scanned = false;
+    rebind = false;
     bc.text = b?.barcode ?? '';
     title.text = b?.title ?? '';
     author.text = b?.author ?? '';
     pub.text = b?.publisher ?? '';
-    year.text = b?.year ?? '';
     pages.text = b?.pages ?? '';
     cat.text = b?.category ?? '';
     inv.text = b?.inventoryNo ?? '';
@@ -111,6 +197,7 @@ class _BooksPageState extends State<BooksPage> {
     qty.text = '${b?.quantity ?? 1}';
     desc.text = b?.description ?? '';
     setState(() {});
+    if (b == null) _suggestInv();
   }
 
   Future<void> _save() async {
@@ -137,7 +224,6 @@ class _BooksPageState extends State<BooksPage> {
       ..title = title.text.trim()
       ..author = author.text.trim()
       ..publisher = pub.text.trim()
-      ..year = year.text.trim()
       ..pages = pages.text.trim()
       ..category = cat.text.trim()
       ..inventoryNo = inv.text.trim()
@@ -155,11 +241,17 @@ class _BooksPageState extends State<BooksPage> {
     }
     final target = copy ?? b;
     final done = copy != null ? 'ADET ARTIRILDI' : (target.id == null ? 'KİTAP KAYDEDİLDİ' : 'KİTAP GÜNCELLENDİ');
+    final auto = Barcodes.isPlaceholder(target.barcode);
     await guard(context, () async {
       await repo.saveBook(target);
+      if (sel == null) {
+        await repo.setSetting('last_shelf', shelf.text.trim());
+        await repo.setSetting('last_cabinet', cab.text.trim());
+        await repo.setSetting('last_category', b.category);
+      }
       await _load();
       if (!mounted) return;
-      bigToast(context, done, '${target.title}  •  adet ${target.quantity}');
+      bigToast(context, done, '${target.title}  •  adet ${target.quantity}${auto ? '\nBarkod verildi: ${target.barcode}' : ''}');
       _next();
       widget.onSaved?.call(target);
     });
@@ -175,20 +267,8 @@ class _BooksPageState extends State<BooksPage> {
     });
   }
 
-  /// Barkodu olmayan kitaba "kurumKodu + sıra" üretir (kılavuzdaki yöntem).
   Future<void> _genBarcode() async {
-    final prefix = await repo.setting('barcode_prefix', '');
-    if (prefix.isEmpty) {
-      // Ön ek yoksa benzersiz iç barkod (200… EAN-13): gerçek kitap barkodlarıyla çakışmaz.
-      final m = (await repo.rawRows("SELECT MAX(barcode) m FROM books WHERE length(barcode)=13 AND barcode LIKE '200%'")).first['m'] as String?;
-      final seq = (m != null && Barcodes.isInternal(m)) ? int.parse(m.substring(3, 12)) + 1 : 1;
-      bc.text = Barcodes.internal(seq);
-      return setState(() {});
-    }
-    final rows = await repo.rawRows("SELECT MAX(CAST(substr(barcode, ?) AS INTEGER)) AS m FROM books WHERE barcode LIKE ? AND length(barcode)=?",
-        [prefix.length + 1, '$prefix%', prefix.length + 4]);
-    final next = ((rows.first['m'] as int?) ?? 0) + 1;
-    bc.text = '$prefix${next.toString().padLeft(4, '0')}';
+    bc.text = await repo.nextBarcode();
     setState(() {});
   }
 
@@ -204,11 +284,26 @@ class _BooksPageState extends State<BooksPage> {
     if (mounted) setState(() => progress = null);
   }
 
-  Future<void> _labels(List<Book> books) async {
+  /// Yalnız barkodunu bizim verdiğimiz kitaplar, her kopyaya bir etiket.
+  Future<void> _printOurs() async {
+    await repo.assignMissingBarcodes();
+    final list = await repo.unprintedLabels();
+    await _load();
+    if (!mounted) return;
+    if (list.isEmpty) return toast(context, 'Basılacak yeni etiket yok.', error: true);
+    if (await _labels([for (final b in list) ...List.filled(b.quantity, b)])) { // vazgeçilirse işaretlenmez
+      await repo.markPrinted(list);
+      await _load();
+    }
+  }
+
+  Future<bool> _labels(List<Book> books) async {
+    var printed = false;
     await guard(context, () async {
       final pdf = await PdfService.create();
-      await pdf.printPdf(await pdf.bookLabels(books), 'Kitap barkodları');
+      printed = await pdf.printPdf(await pdf.bookLabels(books), 'Kitap barkodları');
     });
+    return printed;
   }
 
   @override
@@ -217,22 +312,32 @@ class _BooksPageState extends State<BooksPage> {
       PageTitle('Kitap Kayıt ve Silme İşlemleri', actions: widget.onSaved != null ? const [] : [
         OutlinedButton.icon(onPressed: _excel, icon: const Icon(Icons.table_view), label: const Text('Excel\'den toplu kayıt (.xlsx)')),
         const SizedBox(width: 8),
-        OutlinedButton.icon(onPressed: () => _labels(items), icon: const Icon(Icons.qr_code_2), label: Text('Listedekilerin barkodunu yazdır (${items.length})')),
+        OutlinedButton.icon(onPressed: _printOurs, icon: const Icon(Icons.qr_code_2), label: Text('Bizim barkodları yazdır (${ours.length})')),
       ]),
       if (progress != null) LinearProgressIndicator(value: progress),
       if (widget.onSaved == null)
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-          child: TextField(
+          child: Row(children: [Expanded(child: TextField(
             key: const Key('scan'),
             controller: scanCtl,
             focusNode: scanFocus,
             autofocus: true,
             onSubmitted: _scan,
             style: const TextStyle(fontSize: 20),
-            decoration: const InputDecoration(prefixIcon: Icon(Icons.qr_code_scanner, size: 30), hintText: 'BARKOD OKUT: kayıtlıysa bilgileri gelir, değilse yeni kayıt açılır', filled: true, fillColor: Brand.greenTint, border: OutlineInputBorder()),
-          ),
+            decoration: InputDecoration(prefixIcon: const Icon(Icons.qr_code_scanner, size: 30), hintText: rebind ? 'YENİ BARKODU OKUTUN: seçili kitaba yazılır' : 'BARKOD OKUT: kayıtlıysa bilgileri gelir, değilse yeni kayıt açılır', filled: true, fillColor: rebind ? const Color(0xFFFFF3E0) : Brand.greenTint, border: const OutlineInputBorder()),
+          )),
+            if (Platform.isMacOS) ...[
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: () => setState(() { camera = !camera; camSeen = null; }),
+                icon: Icon(camera ? Icons.videocam_off : Icons.videocam),
+                label: Text(camera ? 'Kamerayı kapat' : 'Kamerayla okut'),
+              ),
+            ],
+          ]),
         ),
+      if (camera) SizedBox(height: 220, width: double.infinity, child: MobileScanner(onDetect: _onCamera)),
       Expanded(
         child: Row(children: [
           Expanded(
@@ -240,15 +345,21 @@ class _BooksPageState extends State<BooksPage> {
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 8, 12),
               child: Column(children: [
-                Row(children: [
-                  Expanded(
-                    child: TextField(
-                      controller: q,
-                      onChanged: (_) => _load(),
-                      decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Ara: kitap adı, yazar veya barkod', isDense: true, border: OutlineInputBorder()),
-                    ),
+                TextField(
+                  controller: q,
+                  onChanged: (_) => _load(),
+                  decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Ara: ad, yazar, barkod', isDense: true, border: OutlineInputBorder()),
+                ),
+                Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                  FilterChip(
+                    label: const Text('Bizim barkodlar'),
+                    selected: onlyOurs,
+                    onSelected: (v) => guard(context, () async {
+                      onlyOurs = v;
+                      if (v) await repo.assignMissingBarcodes();
+                      await _load();
+                    }),
                   ),
-                  const SizedBox(width: 8),
                   DropdownButton<String>(
                     value: by,
                     items: const [
@@ -256,8 +367,19 @@ class _BooksPageState extends State<BooksPage> {
                       DropdownMenuItem(value: 'ad', child: Text('Kitap adı')),
                       DropdownMenuItem(value: 'yazar', child: Text('Yazar')),
                       DropdownMenuItem(value: 'barkod', child: Text('Barkod')),
+                      DropdownMenuItem(value: 'demirbas', child: Text('Demirbaş no')),
                     ],
                     onChanged: (v) { by = v!; _load(); },
+                  ),
+                  DropdownButton<String?>(
+                    value: cabFilter,
+                    items: [const DropdownMenuItem(value: null, child: Text('Dolap: hepsi')), for (final c in cabs) DropdownMenuItem(value: c, child: Text('Dolap $c'))],
+                    onChanged: (v) { cabFilter = v; _load(); },
+                  ),
+                  DropdownButton<String?>(
+                    value: shelfFilter,
+                    items: [const DropdownMenuItem(value: null, child: Text('Raf: hepsi')), for (final s in shelves) DropdownMenuItem(value: s, child: Text('Raf $s'))],
+                    onChanged: (v) { shelfFilter = v; _load(); },
                   ),
                 ]),
                 const SizedBox(height: 8),
@@ -268,17 +390,20 @@ class _BooksPageState extends State<BooksPage> {
                       items: items,
                       selected: sel,
                       onTap: _fill,
+                      rowColor: (b) => ours.contains(b.id) ? Colors.orange.withValues(alpha: .18) : null,
                       columns: [
+                        GridCol('Demirbaş', (b) => b.inventoryNo, width: 110),
                         GridCol('Barkod', (b) => b.barcode, flex: 3),
                         GridCol('Kitap', (b) => b.title, flex: 5),
                         GridCol('Yazar', (b) => b.author, flex: 3),
                         GridCol('Tür', (b) => b.category, flex: 2),
+                        GridCol('Sıra', (b) => places[b.id] ?? '', width: 60),
                         GridCol('Adet', (b) => '${b.available ?? b.quantity}/${b.quantity}', width: 56),
                       ],
                     ),
                   ),
                 ),
-                Align(alignment: Alignment.centerLeft, child: Padding(padding: const EdgeInsets.only(top: 6), child: Text('${items.length} kayıt  (Adet: rafta/toplam)'))),
+                Align(alignment: Alignment.centerLeft, child: Padding(padding: const EdgeInsets.only(top: 6), child: Text('${items.length} kayıt  (Adet: rafta/toplam)  •  turuncu = barkodu bizim, etiket basılacak'))),
               ]),
             ),
           ),
@@ -288,7 +413,7 @@ class _BooksPageState extends State<BooksPage> {
               padding: const EdgeInsets.fromLTRB(8, 0, 16, 12),
               child: Card(
                 child: ListView(padding: const EdgeInsets.all(14), children: [
-                  Text(sel == null ? 'Yeni kitap' : 'Kitabı düzenle', style: Theme.of(context).textTheme.titleMedium),
+                  Text(sel == null ? 'Yeni kitap' : 'Kitabı düzenle${places[sel!.id] == null ? '' : '  •  rafta ${places[sel!.id]}. sırada'}', style: Theme.of(context).textTheme.titleMedium),
                   if (scanned) ...[
                     const SizedBox(height: 8),
                     Container(
@@ -305,24 +430,12 @@ class _BooksPageState extends State<BooksPage> {
                   ],
                   const SizedBox(height: 10),
                   Wrap(spacing: 10, runSpacing: 10, children: [
-                    Labeled('Barkod numarası', bc, width: 368, suffix: IconButton(tooltip: 'Barkod üret', icon: const Icon(Icons.auto_fix_high), onPressed: _genBarcode)),
+                    Labeled('Barkod numarası', bc, width: 368, suffix: IconButton(focusNode: wandFocus, tooltip: 'Barkod üret', icon: const Icon(Icons.auto_fix_high), onPressed: _genBarcode)),
                     Labeled('Kitap adı', title, width: 368, focus: titleFocus),
-                    Labeled('Yazar', author, width: 368),
-                    Labeled('Yayınevi', pub, width: 178),
-                    Labeled('Basım yılı', year, width: 178),
+                    _suggest('Yazar', author, authors),
+                    _suggest('Yayınevi', pub, publishers),
                     Labeled('Sayfa sayısı', pages, width: 178),
-                    SizedBox(
-                      width: 178,
-                      child: Autocomplete<String>(
-                        optionsBuilder: (v) => cats.where((c) => Repo.fold(c).contains(Repo.fold(v.text))),
-                        onSelected: (v) => cat.text = v,
-                        fieldViewBuilder: (c, ctl, fn, _) {
-                          if (ctl.text != cat.text) ctl.text = cat.text;
-                          ctl.addListener(() => cat.text = ctl.text);
-                          return TextField(controller: ctl, focusNode: fn, decoration: const InputDecoration(labelText: 'Türü', isDense: true, border: OutlineInputBorder()));
-                        },
-                      ),
-                    ),
+                    _suggest('Türü', cat, cats, width: 178, minChars: 0),
                     Labeled('Demirbaş no', inv, width: 178),
                     Labeled('Adedi', qty, width: 178, number: true),
                     Labeled('Raf no', shelf, width: 178),
@@ -333,7 +446,13 @@ class _BooksPageState extends State<BooksPage> {
                   Wrap(spacing: 8, runSpacing: 8, children: [
                     FilledButton.icon(onPressed: _save, icon: const Icon(Icons.save), label: const Text('Kaydet')),
                     OutlinedButton.icon(onPressed: _next, icon: const Icon(Icons.add), label: const Text('Yeni kayıt')),
-                    if (sel != null) OutlinedButton.icon(onPressed: () => _labels([sel!]), icon: const Icon(Icons.qr_code), label: const Text('Barkod yazdır')),
+                    if (sel != null) OutlinedButton.icon(onPressed: () => _labels(List.filled(sel!.quantity, sel!)), icon: const Icon(Icons.qr_code), label: Text('Barkod yazdır (${sel!.quantity})')),
+                    if (sel != null && widget.onSaved == null)
+                      OutlinedButton.icon(
+                        onPressed: () { setState(() { rebind = !rebind; camSeen = null; }); scanFocus.requestFocus(); },
+                        icon: const Icon(Icons.qr_code_scanner),
+                        label: Text(rebind ? 'Vazgeç' : 'Barkod değiştir'),
+                      ),
                     if (sel != null) OutlinedButton.icon(onPressed: _delete, icon: const Icon(Icons.delete_outline), label: const Text('Kaydı düş')),
                   ]),
                 ]),

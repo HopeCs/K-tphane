@@ -56,11 +56,12 @@ class PdfService {
         pw.Divider(),
       ]);
 
+  static PdfPageFormat reportFormat(ReportData d) => d.columns.length > 6 ? PdfPageFormat.a4.landscape : PdfPageFormat.a4;
+
   Future<Uint8List> reportPdf(ReportData d, Institution inst) async {
     final doc = pw.Document(theme: theme);
-    final wide = d.columns.length > 6;
     doc.addPage(pw.MultiPage(
-      pageFormat: wide ? PdfPageFormat.a4.landscape : PdfPageFormat.a4,
+      pageFormat: reportFormat(d),
       margin: const pw.EdgeInsets.all(28),
       header: (_) => _header(inst, d.title),
       footer: (c) => pw.Align(
@@ -85,32 +86,44 @@ class PdfService {
     return doc.save();
   }
 
-  /// Kitap barkod etiketleri: A4, 3 sütun x 8 satır.
+  /// Kitap barkod etiketleri: A4'te 3 sütun x 8 satır. Etikette ad, yazar, barkod, numara, dolap, raf.
   Future<Uint8List> bookLabels(List<Book> books) async {
     final doc = pw.Document(theme: theme);
     final items = books.where((b) => b.barcode.trim().isNotEmpty).toList();
+    const margin = 6 * PdfPageFormat.mm; // yazıcıların basamadığı kenar
     const perPage = 24;
     for (var s = 0; s < items.length; s += perPage) {
-      final chunk = items.skip(s).take(perPage).toList();
       doc.addPage(pw.Page(
         pageFormat: PdfPageFormat.a4,
-        margin: const pw.EdgeInsets.all(18),
-        build: (_) => pw.Wrap(spacing: 0, runSpacing: 0, children: [
-          for (final b in chunk)
+        margin: const pw.EdgeInsets.all(margin),
+        build: (_) => pw.Wrap(children: [
+          for (final b in items.skip(s).take(perPage))
             pw.Container(
-              width: (PdfPageFormat.a4.width - 36) / 3,
-              height: (PdfPageFormat.a4.height - 36) / 8,
-              padding: const pw.EdgeInsets.all(6),
-              decoration: pw.BoxDecoration(border: pw.Border.all(color: PdfColors.grey400, width: .3)),
-              child: pw.Column(mainAxisAlignment: pw.MainAxisAlignment.center, children: [
-                pw.Text(b.title, maxLines: 1, style: pw.TextStyle(fontSize: 7.5, fontWeight: pw.FontWeight.bold)),
+              width: (PdfPageFormat.a4.width - 2 * margin) / 3 - .1,
+              height: (PdfPageFormat.a4.height - 2 * margin) / 8 - .1,
+              padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: pw.BoxDecoration(border: pw.Border.all(color: PdfColors.grey400, width: .3)), // kesme çizgisi
+              child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, mainAxisAlignment: pw.MainAxisAlignment.center, children: [
+                pw.Text(b.title, maxLines: 2, style: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold)),
                 pw.SizedBox(height: 2),
-                pw.BarcodeWidget(
-                    barcode: Barcode.code128(),
-                    data: b.barcode,
-                    height: 34,
-                    drawText: true,
-                    textStyle: const pw.TextStyle(fontSize: 8)),
+                pw.Text(b.author, maxLines: 1, style: const pw.TextStyle(fontSize: 7)),
+                pw.SizedBox(height: 3),
+                pw.Row(children: [
+                  pw.BarcodeWidget(
+                      barcode: Barcode.code128(),
+                      data: b.barcode,
+                      width: 32 * PdfPageFormat.mm,
+                      height: 14 * PdfPageFormat.mm,
+                      drawText: true,
+                      textStyle: const pw.TextStyle(fontSize: 8)),
+                  pw.SizedBox(width: 8),
+                  pw.Expanded(
+                    child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+                      if (b.cabinetNo.isNotEmpty) pw.Text('Dolap: ${b.cabinetNo}', maxLines: 1, style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold)),
+                      if (b.shelfNo.isNotEmpty) pw.Text('Raf: ${b.shelfNo}', maxLines: 1, style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold)),
+                    ]),
+                  ),
+                ]),
               ]),
             ),
         ]),
@@ -120,6 +133,7 @@ class PdfService {
     return doc.save();
   }
 
-  Future<void> printPdf(Uint8List bytes, String name) =>
-      Printing.layoutPdf(onLayout: (_) async => bytes, name: name);
+  // dynamicLayout açıkken macOS yazdırma penceresi donuyor: eklenti ana iş parçacığını kilitleyip Dart'tan belge bekliyor.
+  Future<bool> printPdf(Uint8List bytes, String name, {PdfPageFormat format = PdfPageFormat.a4}) =>
+      Printing.layoutPdf(onLayout: (_) async => bytes, name: name, format: format, dynamicLayout: false);
 }

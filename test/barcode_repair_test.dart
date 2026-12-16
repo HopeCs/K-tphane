@@ -68,7 +68,7 @@ void main() {
     final repo = Repo(db.db);
     Future<Book> add(String title, String code, {int q = 1}) async {
       final b = Book(title: title, barcode: code, quantity: q);
-      await repo.saveBook(b);
+      b.id = await db.db.insert('books', b.toMap()); // eski kirli veri: saveBook numara verirdi
       return b;
     }
 

@@ -209,6 +209,9 @@ class Repo {
         case 'barkod':
           where.add('b.barcode LIKE ?');
           args.add(like);
+        case 'demirbas':
+          where.add('b.inventory_no LIKE ?');
+          args.add(like);
         case 'yazar':
           where.add(author);
           args.add(folded);
@@ -255,9 +258,117 @@ class Repo {
 
   Future<int> saveBook(Book b) async {
     b.category = Categories.normalize(b.category);
-    if (b.id == null) return b.id = await db.insert('books', b.toMap());
+    if (Barcodes.isPlaceholder(b.barcode)) b.barcode = await nextBarcode();
+    await _numberCopies(b);
+    if (b.id == null) {
+      b.id = await db.insert('books', b.toMap());
+      await _relinkOpenLoans(b);
+      return b.id!;
+    }
     await db.update('books', b.toMap(), where: 'id=?', whereArgs: [b.id]);
     return b.id!;
+  }
+
+  /// Barkodu olmayan kitaba verilecek sıradaki numara: kurum kodu + sıra, kod yoksa 6 haneli sıra.
+  Future<String> nextBarcode() async {
+    final prefix = await setting('barcode_prefix', '');
+    if (prefix.isNotEmpty) {
+      final m = firstInt(await db.rawQuery('SELECT MAX(CAST(substr(barcode, ?) AS INTEGER)) FROM books WHERE barcode LIKE ? AND length(barcode)=?',
+          [prefix.length + 1, '$prefix%', prefix.length + 4]));
+      return '$prefix${((m ?? 0) + 1).toString().padLeft(4, '0')}';
+    }
+    final m = firstInt(await db.rawQuery("SELECT MAX(CAST(barcode AS INTEGER)) FROM books WHERE length(barcode)=6 AND barcode NOT GLOB '*[^0-9]*' AND CAST(barcode AS INTEGER)>=?",
+        [Barcodes.firstLabelNo]));
+    return '${m == null ? Barcodes.firstLabelNo : m + 1}'.padLeft(6, '0');
+  }
+
+  /// Barkodunu programın verdiği kitaplar.
+  Future<List<Book>> ownBarcodeBooks({String q = '', String by = 'hepsi'}) async {
+    final prefix = await setting('barcode_prefix', '');
+    return (await books(q: q, by: by)).where((b) => Barcodes.isOurs(b.barcode, prefix)).toList();
+  }
+
+  /// Bizim barkodlulardan etiketi henüz basılmayanlar.
+  Future<List<Book>> unprintedLabels() async {
+    final done = (await setting('printed_labels')).split('\n').toSet();
+    return (await ownBarcodeBooks()).where((b) => !done.contains(b.barcode)).toList();
+  }
+
+  Future<void> markPrinted(List<Book> list) async => setSetting('printed_labels',
+      {...(await setting('printed_labels')).split('\n'), for (final b in list) b.barcode}.where((s) => s.isNotEmpty).join('\n'));
+
+  /// En büyük demirbaş no + 1. Düşülen kitapların numarası tekrar verilmez.
+  Future<String> nextInventoryNo() async {
+    var top = 0;
+    for (final r in await db.query('books', columns: ['inventory_no'])) {
+      final s = r['inventory_no'] as String;
+      top = [top, ...inventoryNumbers(s) ?? [int.tryParse(s) ?? 0]].reduce(max);
+    }
+    return '${top + 1}';
+  }
+
+  /// "7-12, 400" → [7..12, 400]. Bu biçimde değilse null.
+  static List<int>? inventoryNumbers(String s) {
+    final out = <int>[];
+    for (final part in s.split(',')) {
+      final m = RegExp(r'^\s*(\d{1,7})(?:-(\d{1,7}))?\s*$').firstMatch(part);
+      if (m == null) return null;
+      final from = int.parse(m[1]!), to = int.parse(m[2] ?? m[1]!);
+      if (to < from || to - from > 9999) return null;
+      for (var n = from; n <= to; n++) {
+        out.add(n);
+      }
+    }
+    return out;
+  }
+
+  /// Her kopyaya bir demirbaş no: eksikler sıradaki boş numaralardan, fazlalar sondan düşer.
+  Future<void> _numberCopies(Book b) async {
+    final nos = inventoryNumbers(b.inventoryNo);
+    if (nos == null || nos.length == b.quantity) return;
+    if (nos.length > b.quantity) {
+      nos.length = max(b.quantity, 1);
+    } else {
+      var next = max(int.parse(await nextInventoryNo()), nos.reduce(max) + 1);
+      while (nos.length < b.quantity) {
+        nos.add(next++);
+      }
+    }
+    final parts = <String>[];
+    for (var i = 0, j = 0; i < nos.length; i = j) {
+      for (j = i + 1; j < nos.length && nos[j] == nos[j - 1] + 1; j++) {}
+      parts.add(j == i + 1 ? '${nos[i]}' : '${nos[i]}-${nos[j - 1]}');
+    }
+    b.inventoryNo = parts.join(', ');
+  }
+
+  /// Yazar / yayınevi önerileri: kayıtlılar + eski listeden saklananlar (ayar: old_author, old_publisher).
+  /// Yalnız harf büyüklüğü/Türkçe harf farkı olanlar tek öneri olur; kayıtlı yazım önceliklidir.
+  Future<List<String>> suggestions(String column) async {
+    assert(column == 'author' || column == 'publisher');
+    final now = await db.rawQuery("SELECT $column v FROM books WHERE active=1 AND $column<>'' GROUP BY $column ORDER BY COUNT(*) DESC");
+    final seen = <String, String>{};
+    for (final v in [...now.map((r) => r['v'] as String), ...(await setting('old_$column', '')).split('\n')]) {
+      if (v.trim().isNotEmpty) seen.putIfAbsent(fold(v.trim()), () => v.trim());
+    }
+    return seen.values.toList();
+  }
+
+  /// Barkodsuz kalmış kayıtlara (eski girişler, Excel) numara verir.
+  Future<void> assignMissingBarcodes() async {
+    for (final b in (await books()).where((b) => Barcodes.isPlaceholder(b.barcode))) {
+      await saveBook(b);
+      await db.update('loans', {'book_barcode': b.barcode}, where: 'book_id=? AND returned_at IS NULL', whereArgs: [b.id]);
+    }
+  }
+
+  /// Kitaplar sıfırdan girilirken: eski kaydı silinmiş açık emanet, aynı barkod + ad girilince bağlanır.
+  Future<void> _relinkOpenLoans(Book b) async {
+    if (Barcodes.isPlaceholder(b.barcode)) return;
+    final r = await db.query('loans', where: 'book_id IS NULL AND returned_at IS NULL AND book_barcode=?', whereArgs: [b.barcode]);
+    for (final l in r.where((l) => BookMerge.sameTitle(l['book_title'] as String, b.title))) {
+      await db.update('loans', {'book_id': b.id}, where: 'id=?', whereArgs: [l['id']]);
+    }
   }
 
   /// "Kitap kaydı düşme". Emanette ise engeller; geçmiş kayıtlar korunur.

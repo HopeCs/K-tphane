@@ -159,7 +159,7 @@ class _InstitutionState extends State<_Institution> {
               await _save();
               final pdf = await PdfService.create();
               final inst = await Institution.load(repo);
-              await pdf.printPdf(await pdf.reportPdf(ReportPreview.sample, inst), 'Önizleme');
+              await pdf.printPdf(await pdf.reportPdf(ReportPreview.sample, inst), 'Önizleme', format: PdfService.reportFormat(ReportPreview.sample));
             }),
             icon: const Icon(Icons.preview),
             label: const Text('Rapor önizleme'),
@@ -233,6 +233,7 @@ class _BarcodesState extends State<_Barcodes> {
   List<Book> books = [];
   final selM = <int>{}, selB = <int>{};
   final mq = TextEditingController(), bq = TextEditingController();
+  bool onlyOurs = false;
 
   @override
   void initState() {
@@ -247,7 +248,7 @@ class _BarcodesState extends State<_Barcodes> {
   }
 
   Future<void> _lb() async {
-    final r = await repo.books(q: bq.text);
+    final r = onlyOurs ? await repo.ownBarcodeBooks(q: bq.text) : await repo.books(q: bq.text);
     if (mounted) setState(() => books = r);
   }
 
@@ -276,12 +277,26 @@ class _BarcodesState extends State<_Barcodes> {
       );
 
   @override
-  Widget build(BuildContext context) => Row(children: [
+  Widget build(BuildContext context) => Column(children: [
+        const SizedBox(height: 8),
+        FilterChip(
+          label: const Text('Barkodu olmayanlar (programın numara verdikleri)'),
+          selected: onlyOurs,
+          onSelected: (v) async {
+            onlyOurs = v;
+            selB.clear();
+            if (v) await repo.assignMissingBarcodes();
+            await _lb();
+            if (v && mounted) setState(() => selB.addAll(books.map((b) => b.id!)));
+          },
+        ),
         _col<Book>('Kitap barkod etiketleri', bq, _lb, books, selB, (b) => b.id!, [GridCol('Barkod', (b) => b.barcode, flex: 2), GridCol('Kitap', (b) => b.title, flex: 4)], () => guard(context, () async {
               final list = books.where((b) => selB.contains(b.id)).toList();
               if (list.isEmpty) return toast(context, 'Kitap seçin.', error: true);
               final pdf = await PdfService.create();
-              await pdf.printPdf(await pdf.bookLabels(list), 'Kitap barkodları');
+              // Barkodsuz kitabın her kopyasına etiket gerekir.
+              final labels = onlyOurs ? [for (final b in list) ...List.filled(b.quantity, b)] : list;
+              await pdf.printPdf(await pdf.bookLabels(labels), 'Kitap barkodları');
             })),
       ]);
 }

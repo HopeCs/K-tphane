@@ -19,6 +19,10 @@ void main() {
     expect(await n('ince'), 1);
     expect(await n('yasar kemal', 'yazar'), 1);
     expect(await n('12', 'barkod'), 1);
+    for (final no in ['10', '9']) {
+      await repo.saveBook(Book(title: 'D$no', inventoryNo: no));
+    }
+    expect(await n('10', 'demirbas'), 1);
     await db.close();
     dir.deleteSync(recursive: true);
   });

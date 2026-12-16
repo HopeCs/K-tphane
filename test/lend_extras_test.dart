@@ -56,6 +56,7 @@ void main() {
     await t.ensureVisible(find.text('Kaydet'));
     await settle();
     await tap(find.text('Kaydet'));
+    await settle(); // kayıt sayfasının kapanma animasyonu bitsin
     expect(find.text('Emanet özeti'), findsOneWidget);
     expect(find.text('Yeni Kitap'), findsOneWidget);
 

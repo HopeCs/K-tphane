@@ -28,7 +28,7 @@ class _ReportView extends StatelessWidget {
             label: const Text('Yazdır'),
             onPressed: () => guard(context, () async {
               final pdf = await PdfService.create();
-              await pdf.printPdf(await pdf.reportPdf(d, await Institution.load(Repo.i)), d.title);
+              await pdf.printPdf(await pdf.reportPdf(d, await Institution.load(Repo.i)), d.title, format: PdfService.reportFormat(d));
             }),
           ),
           TextButton.icon(

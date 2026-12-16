@@ -41,6 +41,15 @@ class Barcodes {
 
   static bool isInternal(String b) => b.length == 13 && b.startsWith('200') && valid13(b);
 
+  /// Eski etiketler 000001–000606; yeni verilen 6 haneli numaralar buradan başlar.
+  static const firstLabelNo = 1000;
+
+  /// Programın verdiği numara mı? (yeni 6 haneli, iç barkod ya da kurum kodu + 4 hane)
+  static bool isOurs(String b, String prefix) =>
+      (b.length == 6 && (int.tryParse(b) ?? 0) >= firstLabelNo) ||
+      (isInternal(b) && b.startsWith('2000')) || // 2001…: eski etiketler
+      (prefix.isNotEmpty && b.length == prefix.length + 4 && b.startsWith(prefix));
+
   // ───── temizleme
   /// Yer tutucu mu? ('', 0, 00, 000, 1, yok, -)
   static bool isPlaceholder(String raw) {
